@@ -134,6 +134,16 @@ const raster = Buffer.from(
   'base64',
 )
 writeFileSync(join(dir, 'gradient.tiff'), raster)
+// Standalone libjpeg baseline image inside TIFF/RAW JPEGInterchangeFormat tags.
+const embeddedJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAeEAACAgICAwAAAAAAAAAAAAABAgMFAAQGByExMv/EABQBAQAAAAAAAAAAAAAAAAAAAAj/xAAeEQAABQUBAAAAAAAAAAAAAAAAAwZzsgECBAU1Nv/aAAwDAQACEQMRAD8Aqr9UcItLG3m3eHUG3MtnuwLJPVwOwjj2ZI40BK/Koqqo9BVAHgDGMYuEn57XMlQtBeU/dz3jJ1H/2Q==', 'base64')
+const rawHeader = Buffer.alloc(74)
+rawHeader.write('II'); rawHeader.writeUInt16LE(42, 2); rawHeader.writeUInt32LE(8, 4); rawHeader.writeUInt16LE(5, 8)
+for (const [index, [tag, value]] of [[256, 6000], [257, 4000], [262, 32803], [513, rawHeader.length], [514, embeddedJpeg.length]].entries()) {
+  const at = 10 + index * 12
+  rawHeader.writeUInt16LE(tag, at); rawHeader.writeUInt16LE(4, at + 2)
+  rawHeader.writeUInt32LE(1, at + 4); rawHeader.writeUInt32LE(value, at + 8)
+}
+writeFileSync(join(dir, 'embedded.nef'), Buffer.concat([rawHeader, embeddedJpeg, Buffer.alloc(1024 * 1024)]))
 
 let route
 let authorized = true
@@ -245,7 +255,7 @@ test('info describes a media file', async () => {
   assert.equal(body.kind, 'media')
   assert.equal(body.media.kind, 'video')
   assert.equal(body.media.type, 'video/mp4')
-  assert.equal(body.media.playable, true)
+  assert.equal(Object.hasOwn(body.media, 'playable'), false)
   assert.equal(body.size, media.length)
   assert.equal(body.name, 'clip.mp4')
 })
@@ -382,6 +392,29 @@ test('raster route returns a complete PNG with the decoded gradient pixels', asy
   assert.equal(head.status, 200)
   assert.equal(head.headers.get('content-type'), 'image/png')
   assert.equal(head.headers.get('x-image-width'), '12')
+  assert.equal((await head.arrayBuffer()).byteLength, 0)
+})
+
+test('embedded RAW worker output owns only the JPEG bytes, not the whole RAW backing buffer', async () => {
+  const { preview } = await import('../lib/formats/raster/tasks.js')
+  const output = preview(Buffer.concat([rawHeader, embeddedJpeg, Buffer.alloc(1024 * 1024)]))
+  assert.equal(output.type, 'image/jpeg')
+  assert.equal(output.bytes.buffer.byteLength, embeddedJpeg.length)
+  assert.deepEqual(Buffer.from(output.bytes), embeddedJpeg)
+})
+
+test('raster route serves an embedded RAW JPEG with matching MIME, bytes and HEAD', async () => {
+  const res = await fetch(url('raster', 'embedded.nef'))
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-type'), 'image/jpeg')
+  assert.equal(res.headers.get('x-image-width'), '3')
+  assert.equal(res.headers.get('x-image-height'), '2')
+  assert.equal(res.headers.get('content-length'), String(embeddedJpeg.length))
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), embeddedJpeg)
+  const head = await fetch(url('raster', 'embedded.nef'), { method: 'HEAD' })
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-type'), 'image/jpeg')
+  assert.equal(head.headers.get('content-length'), String(embeddedJpeg.length))
   assert.equal((await head.arrayBuffer()).byteLength, 0)
 })
 

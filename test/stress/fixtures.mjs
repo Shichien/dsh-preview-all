@@ -347,6 +347,9 @@ const BUILDERS = {
   'many.zip': (path) => writeFileSync(path, zipBytes(Array.from({ length: 200000 }, (_, index) => ({
     name: `dir-${index % 500}/entry-${index}.txt`, data: Buffer.alloc(0), method: 0,
   })))),
+  'long-names.zip': (path) => writeFileSync(path, zipBytes(Array.from({ length: 200000 }, (_, index) => ({
+    name: `${index.toString().padStart(6, '0')}/${'x'.repeat(190)}.txt`, data: Buffer.alloc(0), method: 0,
+  })))),
   'wide.tar': (path) => writeFileSync(path, wideTar(150000, 512, 28 * MIB)),
   'names.tar': (path) => writeFileSync(path, wideTar(100000, 0, 0)),
   'names.7z': derived('names.tar', (path, source) => tar('-c', '--format=7zip', '-f', path, `@${source}`)),

@@ -96,8 +96,38 @@ export const SCENARIOS = [
       expect(/truncated/.test(info.json?.archive?.note ?? ''), 'a truncated listing says so')
       const last = await host.get('entry', file('many.zip'), { query: { entry: 'dir-499/entry-199999.txt' } })
       expect(last.status === 200 && last.bytes === 0, `the last entry answered ${last.status}`)
-      // This file is almost nothing but directory; the lookup has to read all of it.
-      note(`listing JSON ${kib(info.bytes)}; lookup ${last.ms} ms`)
+      const before = host.reads.rangedBytes
+      const again = await host.get('entry', file('many.zip'), { query: { entry: 'dir-499/entry-199999.txt' } })
+      expect(again.status === 200, `cached lookup answered ${again.status}`)
+      expect(host.reads.rangedBytes - before < 1024, 'cached lookup must not reread the directory')
+      note(`listing JSON ${kib(info.bytes)}; lookup ${last.ms} ms, repeat ${again.ms} ms`)
+    },
+  },
+  {
+    name: 'zip-long-names',
+    title: '200,000 long ZIP names: bounded worker lookup and repeated member access',
+    needs: ['long-names.zip'],
+    // At most 64 MiB directory + transfer/read windows + worker overhead.
+    budget: { peakMiB: 160, stallMs: STALL_MS },
+    async run({ host, file, expect, note }) {
+      const member = index => `${index.toString().padStart(6, '0')}/${'x'.repeat(190)}.txt`
+      const first = await host.get('entry', file('long-names.zip'), { query: { entry: member(199999) } })
+      expect(first.status === 200 && first.bytes === 0, `lookup answered ${first.status}`)
+      const coldRead = host.reads.rangedBytes
+      const second = await host.get('entry', file('long-names.zip'), { query: { entry: member(0) } })
+      const repeat = await host.get('entry', file('long-names.zip'), { query: { entry: member(199999) } })
+      expect(second.status === 200 && repeat.status === 200, 'both cached directory lookups succeed')
+      expect(host.reads.rangedBytes - coldRead < 2048, 'further members read only their own local headers')
+      note(`cold ${first.ms} ms/${mib(coldRead)} read; other ${second.ms} ms; repeat ${repeat.ms} ms/${host.reads.rangedBytes - coldRead} B additional`)
+      const timings = [], beforeBatch = host.reads.rangedBytes
+      for (let index = 1; index <= 32; index++) {
+        const answer = await host.get('entry', file('long-names.zip'), { query: { entry: member(index * 6000) } })
+        expect(answer.status === 200 && answer.bytes === 0, `different member ${index} answered ${answer.status}`)
+        timings.push(answer.ms)
+      }
+      expect(host.reads.rangedBytes - beforeBatch < 32 * 1024, 'different-member queries must not reread the directory')
+      timings.sort((a, b) => a - b)
+      note(`32 different members: total ${timings.reduce((sum, ms) => sum + ms, 0)} ms, median ${timings[16]} ms, max ${timings[31]} ms`)
     },
   },
   {
@@ -158,9 +188,11 @@ export const SCENARIOS = [
     async run({ host, file, expect, note }) {
       const info = await host.get('info', file('text.tar.bz2'))
       expect(info.status === 200 && info.json?.kind === 'archive' && info.json.archive.entries.length === 32, `info answered ${info.status} as ${info.json?.kind}: ${info.json?.notice ?? ''}`)
+      const before = host.reads.rangedBytes
       const member = await host.get('entry', file('text.tar.bz2'), { query: { entry: 'chapter-31.txt' } })
       expect(member.status === 200 && member.bytes > MIB - 64, `member answered ${member.status} with ${member.bytes} bytes`)
-      note(`list ${info.ms} ms, extract ${member.ms} ms`)
+      expect(host.reads.rangedBytes - before <= 512, 'cached bzip2 member must not reread or re-expand the stream')
+      note(`list ${info.ms} ms, extract ${member.ms} ms; member read ${host.reads.rangedBytes - before} B`)
     },
   },
   {
@@ -171,9 +203,11 @@ export const SCENARIOS = [
     async run({ host, file, expect, note }) {
       const info = await host.get('info', file('text.tar.xz'))
       expect(info.status === 200 && info.json?.kind === 'archive' && info.json.archive.entries.length === 32, `info answered ${info.status} as ${info.json?.kind}: ${info.json?.notice ?? ''}`)
+      const before = host.reads.rangedBytes
       const member = await host.get('entry', file('text.tar.xz'), { query: { entry: 'chapter-31.txt' } })
       expect(member.status === 200 && member.bytes > MIB - 64, `member answered ${member.status} with ${member.bytes} bytes`)
-      note(`list ${info.ms} ms, extract ${member.ms} ms`)
+      expect(host.reads.rangedBytes - before <= 512, 'cached xz member must not reread or re-expand the stream')
+      note(`list ${info.ms} ms, extract ${member.ms} ms; member read ${host.reads.rangedBytes - before} B`)
     },
   },
   {

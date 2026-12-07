@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateSync, inflateSync } from 'node:zlib'
-import { rasterToPng, sniffRaster, RasterError } from '../lib/formats/raster/decode.js'
+import { rasterToPng, rasterPreview, sniffRaster, RasterError } from '../lib/formats/raster/decode.js'
 
 /* ------------------------------------------------------------------------- *
  * Fixture writers
@@ -144,6 +144,8 @@ function packBitsEncode(data) {
  * @param {number} [spec.rowsPerStrip]
  * @param {number} [spec.planar]
  * @param {number} [spec.orientation]
+ * @param {number[]} [spec.subIfds]
+ * @param {boolean} [spec.jpegInterchange]
  * @param {number[]} [spec.extraSamples]
  * @param {number[]} [spec.colorMap]
  * @param {number[]} [spec.tileSize]  [width, height] to emit tiles instead of strips
@@ -171,6 +173,11 @@ function tiff(spec) {
   if (spec.planar !== undefined) add(284, 3, [spec.planar])
   if (spec.predictor !== undefined) add(317, 3, [spec.predictor])
   if (spec.colorMap !== undefined) add(320, 3, spec.colorMap)
+  if (spec.subIfds !== undefined) add(330, 4, spec.subIfds)
+  if (spec.jpegInterchange) {
+    add(513, 4, [0])
+    add(514, 4, [blocks[0].length])
+  }
   if (spec.extraSamples !== undefined) add(338, 3, spec.extraSamples)
   if (tiled) {
     add(322, 4, [spec.tileSize[0]])
@@ -241,7 +248,7 @@ function tiff(spec) {
   entries.forEach((entry, index) => {
     const at = entryBase + index * entrySize
     let values = entry.values
-    if (entry.tag === offsetTag) values = blockOffsets
+    if (entry.tag === offsetTag || entry.tag === 513) values = blockOffsets
     else if (entry.tag === countTag) values = blocks.map((block) => block.length)
 
     w16(at, entry.tag)
@@ -787,20 +794,290 @@ test('TIFF: associated alpha is passed through and noted', () => {
   assert.match(result.note, /premultiplied/)
 })
 
-test('TIFF: Orientation is ignored rather than obeyed', () => {
-  const width = 3
-  const height = 2
-  const raw = pixels(width, height, 3, (x, y, s) => (x * 70 + y * 15 + s * 5) & 0xff)
-  const plain = tiff({ width, height, samples: 3, blocks: [raw] })
-  const rotated = tiff({ width, height, samples: 3, blocks: [raw], orientation: 6 })
-  // The fixture writer only emits Orientation when asked; both must decode alike.
-  assertPixels(rasterToPng(rotated), width, height, 3, raw)
-  assert.deepEqual([...rasterToPng(rotated).png], [...rasterToPng(plain).png])
+test('TIFF: all eight orientations preserve RGB/RGBA pixels and rotate dimensions', () => {
+  // Source pixels: A B C / D E F. Expected order is written independently
+  // of the coordinate transform, including the two diagonal reflections.
+  const orders = [
+    [0, 1, 2, 3, 4, 5], [2, 1, 0, 5, 4, 3],
+    [5, 4, 3, 2, 1, 0], [3, 4, 5, 0, 1, 2],
+    [0, 3, 1, 4, 2, 5], [3, 0, 4, 1, 5, 2],
+    [5, 2, 4, 1, 3, 0], [2, 5, 1, 4, 0, 3],
+  ]
+  for (const samples of [3, 4]) {
+    for (const big of [false, true]) {
+      for (const order of ['le', 'be']) {
+        const raw = pixels(3, 2, samples, (x, y, s) => (y * 3 + x) * 30 + s * 5)
+        for (let orientation = 1; orientation <= 8; orientation += 1) {
+          const file = tiff({ width: 3, height: 2, samples, big, order, blocks: [raw], orientation })
+          const expected = Uint8Array.from(orders[orientation - 1].flatMap((i) => [...raw.subarray(i * samples, (i + 1) * samples)]))
+          assertPixels(rasterToPng(file), orientation >= 5 ? 2 : 3, orientation >= 5 ? 3 : 2, samples, expected)
+        }
+      }
+    }
+  }
+})
+
+test('TIFF: absent or unknown orientation retains the stored layout', () => {
+  const raw = pixels(3, 2, 3, (x, y, s) => x * 70 + y * 15 + s * 5)
+  for (const orientation of [undefined, 0, 9]) {
+    assertPixels(rasterToPng(tiff({ width: 3, height: 2, samples: 3, blocks: [raw], orientation })), 3, 2, 3, raw)
+  }
 })
 
 /* ------------------------------------------------------------------------- *
  * TIFF: refusals and failures
  * ------------------------------------------------------------------------- */
+
+// Pillow 12.3 / libjpeg: 3x2 RGB, independently encoded baseline JPEG.
+const PREVIEW_JPEG = fromBase64('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAeEAACAgICAwAAAAAAAAAAAAABAgMFAAQGByExMv/EABQBAQAAAAAAAAAAAAAAAAAAAAj/xAAeEQAABQUBAAAAAAAAAAAAAAAAAwZzsgECBAU1Nv/aAAwDAQACEQMRAD8Aqr9UcItLG3m3eHUG3MtnuwLJPVwOwjj2ZI40BK/Koqqo9BVAHgDGMYuEn57XMlQtBeU/dz3jJ1H/2Q==')
+
+test('rasterPreview: complete JPEG strips bypass PNG encoding without changing rasterToPng', () => {
+  for (const big of [false, true]) {
+    for (const order of ['le', 'be']) {
+      for (const photometric of [2, 6]) {
+        const file = tiff({ width: 3, height: 2, samples: 3, compression: 7, photometric, big, order, blocks: [PREVIEW_JPEG] })
+        const preview = rasterPreview(file)
+        assert.equal(preview.type, 'image/jpeg')
+        assert.equal(preview.width, 3)
+        assert.equal(preview.height, 2)
+        assert.deepEqual(preview.bytes, PREVIEW_JPEG)
+        assert.equal(preview.bytes.buffer, file.buffer, 'unrotated JPEG uses a zero-copy view')
+        assertRasterError(() => rasterToPng(file), 'unsupported', /JPEG/)
+      }
+    }
+  }
+})
+
+test('rasterPreview: complete progressive JPEG scans are preserved', () => {
+  const jpeg = fromBase64('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wgARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUAQEAAAAAAAAAAAAAAAAAAAAH/9oADAMBAAIQAxAAAAGqC4Xf/8QAFhABAQEAAAAAAAAAAAAAAAAAAwQV/9oACAEBAAEFAsqJU//EABoRAAAHAAAAAAAAAAAAAAAAAAACAwU0crH/2gAIAQMBAT8Bc5y9zaP/xAAbEQAABwEAAAAAAAAAAAAAAAAAAQIEBTVysf/aAAgBAgEBPwGJr2+E8If/xAAbEAEAAgIDAAAAAAAAAAAAAAABAgMABBETMf/aAAgBAQAGPwK1np0SeyZy1HhJDP/EABgQAQADAQAAAAAAAAAAAAAAAAEAETFh/9oACAEBAAE/IUzOVVoDMAA4T//aAAwDAQACAAMAAAAQ9//EABYRAAMAAAAAAAAAAAAAAAAAAABR8P/aAAgBAwEBPxC45//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQIBAT8QNv/EABcQAQEBAQAAAAAAAAAAAAAAAAExACH/2gAIAQEAAT8QO3nLBFYIQAOBv//Z')
+  const preview = rasterPreview(tiff({ width: 3, height: 2, samples: 3, compression: 7, blocks: [jpeg] }))
+  assert.equal(preview.type, 'image/jpeg')
+  assert.deepEqual(preview.bytes, jpeg)
+})
+
+test('rasterPreview: JPEGInterchangeFormat previews work in TIFF-based RAW', () => {
+  for (const big of [false, true]) {
+    for (const order of ['le', 'be']) {
+      const file = tiff({ width: 6000, height: 4000, samples: 1, bits: 12, photometric: 32803, compression: 1, jpegInterchange: true, big, order, blocks: [PREVIEW_JPEG] })
+      const preview = rasterPreview(file)
+      assert.equal(preview.type, 'image/jpeg')
+      assert.equal(preview.width, 3)
+      assert.equal(preview.height, 2)
+      assert.deepEqual(preview.bytes, PREVIEW_JPEG)
+    }
+  }
+})
+
+test('rasterPreview: TIFF orientation is retained in JPEG EXIF and displayed dimensions', () => {
+  for (let orientation = 1; orientation <= 8; orientation += 1) {
+    const file = tiff({ width: 3, height: 2, samples: 3, compression: 7, orientation, blocks: [PREVIEW_JPEG] })
+    const preview = rasterPreview(file)
+    assert.equal(preview.width, orientation >= 5 ? 2 : 3)
+    assert.equal(preview.height, orientation >= 5 ? 3 : 2)
+    if (orientation > 1) {
+      assert.deepEqual([...preview.bytes.subarray(2, 12)], [255, 225, 0, 34, 69, 120, 105, 102, 0, 0])
+      assert.equal(preview.bytes[30], orientation)
+      assert.deepEqual(preview.bytes.subarray(38), PREVIEW_JPEG.subarray(2), 'compressed JPEG data is unchanged')
+      // With no outer Orientation, the embedded one survives. An explicit outer
+      // orientation overrides it with one EXIF segment rather than duplicates.
+      const embedded = tiff({ width: 3, height: 2, samples: 3, compression: 7, blocks: [preview.bytes] })
+      assert.deepEqual(rasterPreview(embedded).bytes, preview.bytes)
+      assert.equal(rasterPreview(embedded).width, preview.width)
+      const overridden = tiff({ width: 3, height: 2, samples: 3, compression: 7, orientation: 1, blocks: [preview.bytes] })
+      const normal = rasterPreview(overridden)
+      assert.equal(normal.width, 3)
+      assert.equal(normal.bytes[30], 1)
+      assert.equal(normal.bytes.length, preview.bytes.length)
+    }
+  }
+})
+
+/** Append a classic little-endian child TIFF and relocate its IFD pointers. */
+function withSubIfd(parent, child) {
+  const out = Buffer.concat([parent, child])
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  const base = parent.length
+  const count = view.getUint16(base + 8, true)
+  for (let i = 0; i < count; i += 1) {
+    const at = base + 10 + i * 12
+    const tag = view.getUint16(at, true)
+    const type = view.getUint16(at + 2, true)
+    const n = view.getUint32(at + 4, true)
+    if (n * (type === 3 ? 2 : 4) > 4 || tag === 273 || tag === 513) {
+      view.setUint32(at + 8, view.getUint32(at + 8, true) + base, true)
+    }
+  }
+  for (let i = 0; i < view.getUint16(8, true); i += 1) {
+    const at = 10 + i * 12
+    if (view.getUint16(at, true) === 330) view.setUint32(at + 8, base + 8, true)
+  }
+  return out
+}
+
+test('rasterPreview: follows bounded SubIFDs and inherits RAW orientation', () => {
+  const raw = tiff({ width: 6000, height: 4000, samples: 1, bits: 12, photometric: 32803, orientation: 6, subIfds: [0], blocks: [new Uint8Array(1)] })
+  const child = tiff({ width: 3, height: 2, samples: 3, compression: 7, blocks: [PREVIEW_JPEG] })
+  const preview = rasterPreview(withSubIfd(raw, child))
+  assert.equal(preview.type, 'image/jpeg')
+  assert.equal(preview.width, 2)
+  assert.equal(preview.height, 3)
+  assert.equal(preview.bytes[30], 6)
+  const cyclic = tiff({ width: 1, height: 1, samples: 1, bits: 12, photometric: 32803, subIfds: [8], blocks: [new Uint8Array(1)] })
+  assertRasterError(() => rasterPreview(cyclic), 'unsupported')
+})
+
+test('rasterPreview: directory walk includes next IFD and stops at 64 directories', () => {
+  const root = tiff({ width: 1, height: 1, samples: 1, bits: 12, photometric: 32803, subIfds: [0], blocks: [new Uint8Array(1)] })
+  const child = tiff({ width: 3, height: 2, samples: 3, compression: 7, blocks: [PREVIEW_JPEG] })
+  const nextFile = withSubIfd(root, child)
+  const nextView = new DataView(nextFile.buffer, nextFile.byteOffset, nextFile.byteLength)
+  const rootCount = nextView.getUint16(8, true)
+  for (let i = 0; i < rootCount; i += 1) {
+    if (nextView.getUint16(10 + i * 12, true) === 330) nextView.setUint32(18 + i * 12, 0, true)
+  }
+  nextView.setUint32(10 + rootCount * 12, root.length + 8, true)
+  assert.equal(rasterPreview(nextFile).type, 'image/jpeg')
+
+  for (const count of [62, 63]) {
+    // Root + count link-only IFDs + JPEG IFD: exactly 64 or 65 directories.
+    const links = Buffer.alloc(count * 18)
+    for (let i = 0; i < count; i += 1) {
+      links.writeUInt16LE(1, i * 18)
+      links.writeUInt16LE(330, i * 18 + 2)
+      links.writeUInt16LE(4, i * 18 + 4)
+      links.writeUInt32LE(1, i * 18 + 6)
+      links.writeUInt32LE(root.length + (i + 1) * 18 + (i === count - 1 ? 8 : 0), i * 18 + 10)
+    }
+    const file = withSubIfd(Buffer.concat([root, links]), child)
+    const view = new DataView(file.buffer, file.byteOffset, file.byteLength)
+    for (let i = 0; i < rootCount; i += 1) {
+      if (view.getUint16(10 + i * 12, true) === 330) view.setUint32(18 + i * 12, root.length, true)
+    }
+    if (count === 62) assert.equal(rasterPreview(file).type, 'image/jpeg')
+    else assertRasterError(() => rasterPreview(file), 'invalid', /dimensions/)
+  }
+})
+
+test('rasterPreview: malformed, oversized, incomplete and multi-strip JPEGs are refused', () => {
+  const huge = Uint8Array.from(PREVIEW_JPEG)
+  const sof = huge.findIndex((value, i) => value === 255 && huge[i + 1] === 192)
+  huge.fill(255, sof + 5, sof + 9)
+  const brokenLength = Uint8Array.from(PREVIEW_JPEG)
+  brokenLength[4] = 255
+  brokenLength[5] = 255
+  const noTables = Buffer.concat([PREVIEW_JPEG.subarray(0, 2), PREVIEW_JPEG.subarray(sof)])
+  const bad = [PREVIEW_JPEG.subarray(0, PREVIEW_JPEG.length - 1), PREVIEW_JPEG.subarray(2), huge, brokenLength,
+    noTables, Buffer.concat([PREVIEW_JPEG, Buffer.from([0])]), new Uint8Array([255, 216, 255, 217])]
+  for (const jpeg of bad) {
+    assertRasterError(() => rasterPreview(tiff({ width: 3, height: 2, samples: 3, compression: 7, blocks: [jpeg] })), 'unsupported')
+  }
+  assertRasterError(() => rasterPreview(tiff({ width: 3, height: 4, samples: 3, compression: 7, rowsPerStrip: 2, blocks: [PREVIEW_JPEG, PREVIEW_JPEG] })), 'unsupported')
+  assertRasterError(() => rasterPreview(tiff({ width: 3, height: 4, samples: 3, compression: 7, blocks: [PREVIEW_JPEG] })), 'unsupported')
+})
+
+test('rasterPreview: falls back to PNG for supported raster pages', () => {
+  const raw = pixels(3, 2, 3, (x, y, c) => x * 20 + y * 40 + c * 10)
+  const file = tiff({ width: 3, height: 2, samples: 3, blocks: [raw] })
+  const result = rasterPreview(file)
+  assert.equal(result.type, 'image/png')
+  assertPixels({ ...result, png: result.bytes }, 3, 2, 3, raw)
+  assert.equal(rasterPreview(PREVIEW_JPEG), undefined)
+})
+
+test('rasterPreview: downsamples strips before conversion, then applies TIFF orientation', () => {
+  const width = 4097
+  const height = 7
+  const raw = pixels(width, height, 4, (x, y, c) => (x * 7 + y * 29 + c * 41) & 255)
+  const blocks = []
+  for (let y = 0; y < height; y += 2) blocks.push(deflateSync(applyPredictor8(raw.subarray(y * width * 4, Math.min(height, y + 2) * width * 4), width * 4, 4)))
+  const file = tiff({ width, height, samples: 4, compression: 8, predictor: 2, rowsPerStrip: 2, orientation: 6, blocks })
+  const preview = rasterPreview(file)
+  assert.equal(preview.sourceWidth, height)
+  assert.equal(preview.sourceHeight, width)
+  const expected = pixels(4, 2560, 4, (x, y, c) => {
+    const sx = Math.floor(y * width / 2560)
+    const sy = Math.floor((3 - x) * height / 4)
+    return (sx * 7 + sy * 29 + c * 41) & 255
+  })
+  assertPixels({ ...preview, png: preview.bytes }, 4, 2560, 4, expected)
+  assertPixels(rasterToPng(tiff({ width, height, samples: 4, blocks: [raw] })), width, height, 4, raw)
+})
+
+test('rasterPreview: downsamples partial TIFF tiles across tile boundaries', () => {
+  const width = 4097
+  const height = 7
+  const tileSize = [1371, 3]
+  const blocks = []
+  for (let ty = 0; ty < Math.ceil(height / 3); ty += 1) {
+    for (let tx = 0; tx < Math.ceil(width / 1371); tx += 1) {
+      blocks.push(pixels(1371, 3, 3, (x, y, c) => ((tx * 1371 + x) * 13 + (ty * 3 + y) * 31 + c * 53) & 255))
+    }
+  }
+  const preview = rasterPreview(tiff({ width, height, samples: 3, tileSize, blocks }))
+  const expected = pixels(2560, 4, 3, (x, y, c) => (Math.floor(x * width / 2560) * 13 + Math.floor(y * height / 4) * 31 + c * 53) & 255)
+  assertPixels({ ...preview, png: preview.bytes }, 2560, 4, 3, expected)
+  assert.equal(preview.sourceWidth, width)
+  assert.equal(preview.sourceHeight, height)
+})
+
+test('rasterPreview: samples packed 1/4-bit and 16-bit TIFF values before scaling', () => {
+  const width = 4097
+  const height = 5
+  for (const bits of [1, 4, 16]) {
+    for (const order of ['le', 'be']) {
+      const stride = Math.ceil(width * bits / 8)
+      const raw = new Uint8Array(stride * height)
+      const view = new DataView(raw.buffer)
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const value = (x * 7 + y * 13) & 255
+          if (bits === 16) view.setUint16(y * stride + x * 2, value * 256 + 99, order === 'le')
+          else if (bits === 4) raw[y * stride + (x >> 1)] |= (value & 15) << (x % 2 === 0 ? 4 : 0)
+          else raw[y * stride + (x >> 3)] |= (value & 1) << (7 - (x % 8))
+        }
+      }
+      const preview = rasterPreview(tiff({ width, height, samples: 1, photometric: 1, bits, order, blocks: [raw] }))
+      const expected = pixels(2560, 3, 3, (x, y) => {
+        const value = (Math.floor(x * width / 2560) * 7 + Math.floor(y * height / 3) * 13) & 255
+        return bits === 16 ? value : bits === 4 ? (value & 15) * 17 : (value & 1) * 255
+      })
+      assertPixels({ ...preview, png: preview.bytes }, 2560, 3, 3, expected)
+    }
+  }
+})
+
+test('rasterPreview: bounds tall images and never upscales small images', () => {
+  for (const [width, height, outWidth, outHeight] of [[2, 5121, 1, 2560], [1, 8192, 1, 2560], [17, 9, 17, 9], [2560, 1, 2560, 1]]) {
+    const raw = pixels(width, height, 3, (x, y, c) => (x * 11 + y * 17 + c * 23) & 255)
+    const preview = rasterPreview(tiff({ width, height, samples: 3, blocks: [raw] }))
+    const expected = pixels(outWidth, outHeight, 3, (x, y, c) => (Math.floor(x * width / outWidth) * 11 + Math.floor(y * height / outHeight) * 17 + c * 23) & 255)
+    assertPixels({ ...preview, png: preview.bytes }, outWidth, outHeight, 3, expected)
+    assert.equal(preview.sourceWidth, width)
+    assert.equal(preview.sourceHeight, height)
+  }
+})
+
+test('rasterPreview: PSD raw/RLE/ZIP/prediction produce bounded RGB and alpha at 8/16 bits', () => {
+  const width = 4097
+  const height = 7
+  for (const depth of [8, 16]) {
+    const step = depth / 8
+    const planes = [0, 1, 2, 3].map((c) => pixels(width * step, height, 1, (x, y) => step === 2 && x % 2 === 1 ? 99 : (Math.floor(x / step) * 7 + y * 29 + c * 41) & 255))
+    for (const compression of [0, 1, 2, 3]) {
+      const file = buildPsd({ width, height, depth, compression, planes })
+      const preview = rasterPreview(file)
+      const expected = pixels(2560, 4, 4, (x, y, c) => (Math.floor(x * width / 2560) * 7 + Math.floor(y * height / 4) * 29 + c * 41) & 255)
+      assertPixels({ ...preview, png: preview.bytes }, 2560, 4, 4, expected)
+      assert.equal(preview.sourceWidth, width)
+      assert.equal(preview.sourceHeight, height)
+      if (compression === 0 && depth === 8) assertPixels(rasterToPng(file), width, height, 4, interleave(planes, width * height))
+    }
+  }
+  const small = rasterPreview(buildPsd({ width: 3, height: 2, planes: [new Uint8Array(6), new Uint8Array(6), new Uint8Array(6)] }))
+  assertPixels({ ...small, png: small.bytes }, 3, 2, 3, new Uint8Array(18))
+  assert.equal(small.sourceWidth, 3)
+  assert.equal(small.sourceHeight, 2)
+})
 
 test('TIFF: embedded JPEG compression is refused, not faked', () => {
   const raw = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46])
@@ -878,6 +1155,7 @@ test('TIFF: a huge PSD is too large too', () => {
  * @param {Uint8Array[]} spec.planes  one plane per channel
  * @param {number} [spec.version]
  * @param {number} [spec.compression]  0 raw, 1 RLE, 2 ZIP, 3 ZIP+prediction
+ * @param {boolean} [spec.channelStreams]  one ZIP stream per channel
  * @param {boolean} [spec.omitComposite]
  * @returns {Uint8Array}
  */
@@ -925,8 +1203,8 @@ function buildPsd(spec) {
     body = Buffer.concat(parts)
   } else {
     const predicted = spec.planes.map((plane) => (compression === 3 ? applyPsdPrediction(plane, rowSize, depth) : plane))
-    const stream = new Uint8Array(deflateSync(Buffer.concat(predicted.map((plane) => Buffer.from(plane)))))
-    body = Buffer.concat([Buffer.from([0, compression]), Buffer.from(stream)])
+    const streams = spec.channelStreams ? predicted.map((plane) => deflateSync(plane)) : [deflateSync(Buffer.concat(predicted.map((plane) => Buffer.from(plane))))]
+    body = Buffer.concat([Buffer.from([0, compression]), ...streams])
   }
 
   const layers = spec.omitComposite === true ? Buffer.alloc(0) : body
@@ -979,6 +1257,46 @@ test('PSD: ZIP composite decodes', () => {
   const planes = [0, 1, 2].map((c) => pixels(width, height, 1, (x, y) => (x * 44 + y * 9 + c * 33) & 0xff))
   const file = buildPsd({ width, height, planes, compression: 2 })
   assertPixels(rasterToPng(file), width, height, 3, interleave(planes, width * height))
+})
+
+test('PSD: separate ZIP channel streams decode in PSD/PSB with prediction and alpha', () => {
+  for (const version of [1, 2]) {
+    for (const compression of [2, 3]) {
+      for (const depth of [8, 16]) {
+        const width = 3
+        const height = 2
+        const planes = [0, 1, 2, 3].map((c) => pixels(width * (depth / 8), height, 1, (x, y) => (x * 17 + y * 41 + c * 59) & 255))
+        const file = buildPsd({ version, compression, depth, width, height, planes, channelStreams: true })
+        const expected = interleave(planes.map((plane) => depth === 8 ? plane : plane.filter((_, i) => i % 2 === 0)), width * height)
+        assertPixels(rasterToPng(file), width, height, 4, expected)
+      }
+    }
+  }
+})
+
+test('PSD: ZIP rejects oversized first and later channel streams', () => {
+  const bomb = new Uint8Array(8 * 1024 * 1024)
+  for (const compression of [2, 3]) {
+    for (const channelStreams of [false, true]) {
+      const file = buildPsd({ width: 1, height: 1, compression, channelStreams, planes: [bomb, new Uint8Array(1), new Uint8Array(1)] })
+      assertRasterError(() => rasterToPng(file), 'invalid', /ZIP/)
+    }
+    const later = buildPsd({ width: 1, height: 1, compression, channelStreams: true, planes: [new Uint8Array(1), bomb, new Uint8Array(1)] })
+    assertRasterError(() => rasterToPng(later), 'invalid', /ZIP/)
+  }
+})
+
+test('PSD: ZIP rejects incomplete or wrongly sized channels instead of zero filling', () => {
+  for (const compression of [2, 3]) {
+    for (const channelStreams of [false, true]) {
+      const missing = buildPsd({ width: 2, height: 2, channels: 3, compression, channelStreams, planes: [new Uint8Array(4)] })
+      assertRasterError(() => rasterToPng(missing), 'invalid', /ZIP/)
+      const short = buildPsd({ width: 2, height: 2, compression, channelStreams, planes: [new Uint8Array(3), new Uint8Array(4), new Uint8Array(4)] })
+      assertRasterError(() => rasterToPng(short), 'invalid', /ZIP/)
+      const complete = buildPsd({ width: 2, height: 2, compression, channelStreams, planes: [new Uint8Array(4), new Uint8Array(4), new Uint8Array(4)] })
+      assertRasterError(() => rasterToPng(complete.subarray(0, complete.length - 2)), 'invalid', /ZIP/)
+    }
+  }
 })
 
 test('PSD: ZIP with prediction decodes', () => {

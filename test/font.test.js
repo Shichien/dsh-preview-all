@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { deflateSync } from 'node:zlib'
 import { parseFontInfo, sniffFontFormat } from '../lib/formats/font/parse.js'
+import { describe } from '../lib/formats/font/index.js'
+import { offloadState, stopWorker } from '../lib/shared/offload.js'
 
 /** Big-endian u16 into a plain array. */
 function be16(value) {
@@ -322,6 +324,92 @@ test('parseFontInfo inflates WOFF tables', () => {
   assert.equal(info.glyphCount, 5)
   assert.equal(info.weight, 500)
   assert.equal(info.italic, false)
+})
+
+test('WOFF metadata does not decompress unused outlines or private tables', () => {
+  const tables = buildTables().filter((table) => table.tag !== 'glyf')
+  tables.push({ tag: 'glyf', data: new Uint8Array(1024) }, { tag: 'PRIV', data: new Uint8Array(1024) })
+  const bytes = buildWoff(tables)
+  const view = new DataView(bytes.buffer)
+  for (let i = tables.length - 2; i < tables.length; i++) {
+    // Neither table is needed to describe the font, even if its compressed
+    // body is unsupported or damaged. Presence identifies the outline type.
+    const record = 44 + i * 20
+    bytes[view.getUint32(record + 4)] = 0xff
+  }
+  const info = parseFontInfo(bytes)
+  assert.equal(info.family, 'Example Sans')
+  assert.equal(info.outline, 'truetype')
+})
+
+test('WOFF metadata rejects inflated lengths above the declaration or hard cap', () => {
+  const expanded = new Uint8Array(1024 * 1024)
+  expanded.set(buildNameTable([{ nameID: 1, text: 'Readable family' }]))
+  const bytes = buildWoff([{ tag: 'name', data: expanded }])
+  const view = new DataView(bytes.buffer)
+  // A tiny declared name table must not inflate the actual MiB and clip it.
+  view.setUint32(44 + 12, view.getUint32(44 + 8) + 1)
+  assert.equal(parseFontInfo(bytes), undefined)
+  // An enormous declaration is rejected before attempting to inflate.
+  view.setUint32(44 + 12, 0xffffffff)
+  assert.equal(parseFontInfo(bytes), undefined)
+})
+
+test('WOFF metadata rejects shorter output than its declared length', () => {
+  const bytes = buildWoff([{ tag: 'name', data: buildNameTable([{ nameID: 1, text: 'Family'.repeat(100) }]) }])
+  const view = new DataView(bytes.buffer)
+  view.setUint32(44 + 12, view.getUint32(44 + 12) + 1)
+  assert.equal(parseFontInfo(bytes), undefined)
+})
+
+test('name aliases keep the first equally ranked record and permit an empty winner fallback', (t) => {
+  const count = 2000
+  const length = 32766
+  const stringsAt = 6 + count * 12
+  const table = new Uint8Array(stringsAt + length).fill(0x41)
+  const view = new DataView(table.buffer)
+  view.setUint16(0, 0)
+  view.setUint16(2, count)
+  view.setUint16(4, stringsAt)
+  for (let i = 0; i < count; i++) {
+    const at = 6 + i * 12
+    view.setUint16(at, 3)
+    view.setUint16(at + 2, 1)
+    view.setUint16(at + 4, 0x0409)
+    view.setUint16(at + 6, 1)
+    view.setUint16(at + 8, length)
+    view.setUint16(at + 10, 0)
+  }
+  const font = assembleSfnt(0x00010000, [{ tag: 'name', data: table }])
+  let decodedUnits = 0
+  const original = String.fromCharCode
+  const mocked = t.mock.method(String, 'fromCharCode', (...units) => {
+    decodedUnits += units.length
+    return original(...units)
+  })
+  const aliased = parseFontInfo(font)
+  mocked.mock.restore()
+  assert.equal(aliased.family, '\u4141'.repeat(length / 2))
+  // Count work, not wall time: duplicate records must not decode the same
+  // 16K string thousands of times on a slow or busy machine.
+  assert.ok(decodedUnits <= length, `decoded ${decodedUnits} code units for one winning name`)
+  const info = parseFontInfo(buildTtf({ names: [
+    { nameID: 1, text: '   ' }, { nameID: 1, text: 'Winner' }, { nameID: 1, text: 'Later' },
+  ] }))
+  assert.equal(info.family, 'Winner')
+})
+
+test('font description parses metadata in the worker and keeps unknown-font fallback', async (t) => {
+  t.after(stopWorker)
+  const bytes = buildTtf()
+  const ctx = { fs: { readByteRange: async (_target, { offset, length }) => bytes.slice(offset, offset + length) } }
+  const result = await describe({ ctx, target: {}, size: bytes.length, path: 'example.ttf' })
+  assert.equal(result.font.family, 'Example Sans')
+  assert.equal(offloadState().inline, false)
+  assert.equal(offloadState().workerRunning, true)
+  const fallback = await describe({ ctx, target: {}, size: 4, path: 'unknown.ttf' })
+  assert.equal(fallback.font.format, 'ttf')
+  assert.equal(fallback.font.family, undefined)
 })
 
 test('parseFontInfo identifies WOFF 2.0 without decompressing it', () => {
